@@ -7,9 +7,23 @@ which enables files to be encrypted to age identities sealed by the TPM.
 
 # Features
 
-* Keys created on the TPM, sealed outside of it
+* Post-quantum hybrid keys (`ML-KEM-768 + P-256`, `age1tagpq1...` / `mlkem768p256tagv2`, default since `--pq=true`)
+* Classic P-256 keys (`age1tag1...`, `p256tagv2` & legacy `p256tag` decryption compatibility)
+* Keys created on the TPM, sealed outside of it (ML-KEM-768 seed sealed to the same TPM SRK & PIN)
+* Identity-as-recipient support (`age -e -i age-identity.txt`) with `postquantum` label
 * PIN support
-* TPM session encryption
+* TPM session encryption (AES-128 parameter encryption on both `EncryptIn` and `EncryptOut`)
+
+## Post-Quantum Hybrid Mode (`--pq`, default)
+
+By default, `age-plugin-tpm --generate` creates a **Version 3 hybrid post-quantum identity** (`age1tagpq1...`, compatible with `age v1.4.0+` / `rage v0.13.0+` under `AGE_PQC_REQUIRED=YES`):
+
+* The P-256 ECDH private key is generated and stays inside the TPM (`FixedTPM`, `FixedParent`).
+* The 64-byte ML-KEM-768 decapsulation seed is sealed to the same TPM SRK and optional PIN using a TPM2 `TPM_ALG_KEYEDHASH` sealed data object (`FixedTPM`, `FixedParent`), transmitted over encrypted TPM sessions, verified against the stored encapsulation key on unwrap, and zeroized in memory immediately after use.
+* Hybrid identities strictly unwrap `mlkem768p256tagv2` / `mlkem768p256tag` stanzas and refuse downgrade to classic `p256tag*` or `tpm-ecc`.
+* **Security boundary:** Ciphertexts are protected against harvest-now-decrypt-later (HNDL) quantum attacks and stolen identity files cannot be unsealed off-device without the TPM (+ PIN). During decryption, however, the ML-KEM-768 seed briefly enters host memory for software decapsulation, which is weaker against a compromised host than future hardware-native PQC TPMs.
+
+To generate a legacy non-PQ classic P-256 identity (`age1tag1...`), pass `--pq=false` (not recommended for long-term secrets).
 
 ## Installation
 
