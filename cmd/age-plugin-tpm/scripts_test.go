@@ -20,6 +20,7 @@ func TestMain(m *testing.M) {
 			p.HandleRecipient(func(data []byte) (age.Recipient, error) {
 				// TODO: Remove
 				// Backwards compat waiting for new release
+				//lint:ignore SA1019 intentional: test helper for classic age1tag1 recipients.
 				return tag.NewClassicRecipient(data)
 			})
 			p.HandleIdentity(func(data []byte) (age.Identity, error) {
