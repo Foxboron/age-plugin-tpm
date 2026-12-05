@@ -28,15 +28,15 @@ To generate a legacy non-PQ classic P-256 identity (`age1tag1...`), pass `--pq=f
 
 ## Installation
 
-Install from this fork branch (`feat/tagv2-mlkem768-pq`):
+The simplest way of installing this plugin is by running the following go command:
 
-```bash
-git clone -b feat/tagv2-mlkem768-pq https://github.com/leoncamel/age-plugin-tpm.git
-cd age-plugin-tpm
-go install ./cmd/age-plugin-tpm
-```
+`go install github.com/foxboron/age-plugin-tpm/cmd/age-plugin-tpm@latest`
 
-For upstream classic releases (`v1.0.1`, non-PQ), see [Foxboron/age-plugin-tpm](https://github.com/Foxboron/age-plugin-tpm/releases).
+Or from a local checkout:
+
+`go install ./cmd/age-plugin-tpm`
+
+Alternatively download the [pre-built binaries](https://github.com/foxboron/age-plugin-tpm/releases).
 
 # Usage
 
