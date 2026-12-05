@@ -112,3 +112,43 @@ func TestIdentityCreateEncodeDecode(t *testing.T) {
 		t.Fatalf("failed to parse identityes")
 	}
 }
+
+func TestHybridIdentityCreateEncodeDecode(t *testing.T) {
+	tpm, err := simulator.OpenSimulator()
+	if err != nil {
+		t.Fatalf("failed opening tpm: %v", err)
+	}
+	defer tpm.Close()
+
+	SetLogger(io.Discard)
+	identity, rsp, err := CreateHybridIdentity(tpm, []byte("secret-pin"))
+	if err != nil {
+		t.Fatalf("CreateHybridIdentity failed: %v", err)
+	}
+	if !identity.IsHybrid() || identity.Version != 3 || !identity.HasPIN() {
+		t.Fatalf("unexpected hybrid identity metadata: version=%d hybrid=%v pin=%v", identity.Version, identity.IsHybrid(), identity.HasPIN())
+	}
+	if !rsp.Hybrid() {
+		t.Fatalf("expected hybrid tag recipient")
+	}
+
+	encoded := identity.String()
+	decoded, err := DecodeIdentity(encoded)
+	if err != nil {
+		t.Fatalf("DecodeIdentity failed: %v", err)
+	}
+	if !decoded.IsHybrid() || decoded.Version != 3 || !decoded.HasPIN() {
+		t.Fatalf("decoded metadata mismatch: version=%d hybrid=%v pin=%v", decoded.Version, decoded.IsHybrid(), decoded.HasPIN())
+	}
+	if decoded.String() != encoded {
+		t.Fatalf("round-trip identity encoding mismatch")
+	}
+
+	decodedRsp, err := decoded.Recipient()
+	if err != nil {
+		t.Fatalf("decoded.Recipient failed: %v", err)
+	}
+	if decodedRsp.String() != rsp.String() {
+		t.Fatalf("recipient mismatch: got %q want %q", decodedRsp.String(), rsp.String())
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -38,17 +39,21 @@ func (p PINStatus) String() string {
 
 // Identity is the base Identity file for serialziation/deserialization
 type Identity struct {
-	Version uint8
-	PIN     PINStatus
-	Private tpm2.TPM2BPrivate
-	Public  tpm2.TPM2BPublic
-	SRKName *tpm2.TPM2BName
+	Version     uint8
+	PIN         PINStatus
+	Private     tpm2.TPM2BPrivate
+	Public      tpm2.TPM2BPublic
+	SRKName     *tpm2.TPM2BName
+	SeedPrivate tpm2.TPM2BPrivate
+	SeedPublic  tpm2.TPM2BPublic
+	MLKEMPublic []byte
 
 	// Private fields for implementation details
-	publickey *ecdh.PublicKey
-	p         *plugin.Plugin
-	tpm       transport.TPMCloser
-	pin       func() ([]byte, error)
+	publickey   *ecdh.PublicKey
+	mlkemPubKey *mlkem.EncapsulationKey768
+	p           *plugin.Plugin
+	tpm         transport.TPMCloser
+	pin         func() ([]byte, error)
 }
 
 var _ age.Identity = &Identity{}
@@ -66,24 +71,38 @@ func (i *Identity) Callbacks(plugin *plugin.Plugin, tpm transport.TPMCloser, pin
 	i.pin = pin
 }
 
+func (i *Identity) IsHybrid() bool {
+	return i.Version >= 3 && i.mlkemPubKey != nil
+}
+
 func (i *Identity) Unwrap(stanzas []*age.Stanza) (fileKey []byte, err error) {
 	if i.checktpm() {
 		panic("missing tpm or age.Plugin access")
 	}
 	var resp age.Identity
 	for _, stanza := range stanzas {
-		switch stanza.Type {
-		case "p256tag", "p256tagv2":
-			resp = NewTPMTagIdentity(i.tpm, i.pin, i)
-		case "tpm-ecc":
-			if i.p != nil {
-				if err := i.p.DisplayMessage("The file was encrypted with a previous version of age-plugin-tpm. Please re-encrypt the file!"); err != nil {
-					return nil, fmt.Errorf("failed displaying message: %v", err)
-				}
+		if i.IsHybrid() {
+			switch stanza.Type {
+			case "mlkem768p256tagv2", "mlkem768p256tag":
+				resp = NewTPMTagIdentity(i.tpm, i.pin, i)
+			default:
+				// Never allow a PQ hybrid identity to unwrap classic stanzas.
+				continue
 			}
-			resp = NewTPMIdentity(i.tpm, i.pin, i)
-		default:
-			continue
+		} else {
+			switch stanza.Type {
+			case "p256tag", "p256tagv2":
+				resp = NewTPMTagIdentity(i.tpm, i.pin, i)
+			case "tpm-ecc":
+				if i.p != nil {
+					if err := i.p.DisplayMessage("The file was encrypted with a previous version of age-plugin-tpm. Please re-encrypt the file!"); err != nil {
+						return nil, fmt.Errorf("failed displaying message: %v", err)
+					}
+				}
+				resp = NewTPMIdentity(i.tpm, i.pin, i)
+			default:
+				continue
+			}
 		}
 		fileKey, err := resp.Unwrap([]*age.Stanza{stanza})
 		if errors.Is(err, age.ErrIncorrectIdentity) {
@@ -110,6 +129,9 @@ func (i *Identity) TPMRecipient() *TPMRecipient {
 }
 
 func (i *Identity) Recipient() (*tag.Recipient, error) {
+	if i.IsHybrid() {
+		return NewHybridTagRecipient(i.mlkemPubKey, i.publickey)
+	}
 	return NewTagRecipient(i.publickey)
 }
 
@@ -128,6 +150,12 @@ func (i *Identity) String() string {
 	pub = append(pub, tpm2.Marshal(i.Private)...)
 	if i.Version > 1 {
 		pub = append(pub, tpm2.Marshal(i.SRKName)...)
+	}
+	if i.Version >= 3 {
+		pub = append(pub, tpm2.Marshal(i.SeedPublic)...)
+		pub = append(pub, tpm2.Marshal(i.SeedPrivate)...)
+		pub = binary.BigEndian.AppendUint16(pub, uint16(len(i.MLKEMPublic)))
+		pub = append(pub, i.MLKEMPublic...)
 	}
 	b.Write(pub)
 
@@ -148,6 +176,9 @@ func DecodeIdentity(s string) (*Identity, error) {
 		if err := binary.Read(r, binary.BigEndian, f); err != nil {
 			return nil, err
 		}
+	}
+	if key.Version < 1 || key.Version > 3 {
+		return nil, fmt.Errorf("unsupported identity version: %d", key.Version)
 	}
 
 	public, err := tpm2.Unmarshal[tpm2.TPM2BPublic](r.Bytes())
@@ -174,11 +205,49 @@ func DecodeIdentity(s string) (*Identity, error) {
 	key.publickey = ecdhKey
 
 	if key.Version > 1 {
-		name, err := tpm2.Unmarshal[tpm2.TPM2BName](r.Bytes())
+		srkName, err := tpm2.Unmarshal[tpm2.TPM2BName](r.Bytes())
 		if err != nil {
 			return nil, err
 		}
-		key.SRKName = name
+		r.Next(len(srkName.Buffer) + 2)
+		key.SRKName = srkName
+	}
+
+	if key.Version >= 3 {
+		seedPublic, err := tpm2.Unmarshal[tpm2.TPM2BPublic](r.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("failed parsing sealed seed TPMTPublic: %v", err)
+		}
+		r.Next(len(seedPublic.Bytes()) + 2)
+
+		seedPrivate, err := tpm2.Unmarshal[tpm2.TPM2BPrivate](r.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("failed parsing sealed seed TPMTPrivate: %v", err)
+		}
+		r.Next(len(seedPrivate.Buffer) + 2)
+
+		var ekLen uint16
+		if err := binary.Read(r, binary.BigEndian, &ekLen); err != nil {
+			return nil, fmt.Errorf("failed reading ML-KEM public key length: %v", err)
+		}
+		if int(ekLen) != mlkem.EncapsulationKeySize768 {
+			return nil, fmt.Errorf("invalid ML-KEM public key length: %d", ekLen)
+		}
+		if r.Len() < int(ekLen) {
+			return nil, fmt.Errorf("truncated ML-KEM public key")
+		}
+		ekBytes := make([]byte, ekLen)
+		copy(ekBytes, r.Next(int(ekLen)))
+
+		ek, err := mlkem.NewEncapsulationKey768(ekBytes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ML-KEM-768 public key: %v", err)
+		}
+
+		key.SeedPublic = *seedPublic
+		key.SeedPrivate = *seedPrivate
+		key.MLKEMPublic = ekBytes
+		key.mlkemPubKey = ek
 	}
 
 	return &key, nil

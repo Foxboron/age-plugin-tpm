@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -23,6 +24,18 @@ func NewTagRecipientFromBytes(s []byte) (*tag.Recipient, error) {
 
 func NewTagRecipient(ecc *ecdh.PublicKey) (*tag.Recipient, error) {
 	return tag.NewClassicRecipient(MarshalCompressedEC(ecc))
+}
+
+func NewHybridTagRecipient(ek *mlkem.EncapsulationKey768, ecc *ecdh.PublicKey) (*tag.Recipient, error) {
+	if ek == nil || ecc == nil {
+		return nil, fmt.Errorf("missing hybrid public key component")
+	}
+	ekBytes := ek.Bytes()
+	eccBytes := ecc.Bytes() // 65-byte uncompressed P-256 point
+	raw := make([]byte, 0, len(ekBytes)+len(eccBytes))
+	raw = append(raw, ekBytes...)
+	raw = append(raw, eccBytes...)
+	return tag.NewHybridRecipient(raw)
 }
 
 type TPMRecipient struct {

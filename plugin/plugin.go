@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"crypto/mlkem"
 	"encoding/base64"
 	"fmt"
 
@@ -70,10 +71,7 @@ func createTransientSRK(tpm transport.TPMCloser) (*tpm2.AuthHandle, *tpm2.TPMTPu
 	}, srkPublic, nil
 }
 
-// Creates a new identity. It initializes a new SRK parent in the TPM and
-// returns the identity and the corresponding recipient.
-// Note: It does not load the identity key into the TPM.
-func CreateIdentity(tpm transport.TPMCloser, pin []byte) (*Identity, *tag.Recipient, error) {
+func acquireCreateSRK(tpm transport.TPMCloser) (*tpm2.AuthHandle, *tpm2.TPMTPublic, error) {
 	srkHandle, srkPublic, err := getSharedSRK(tpm)
 	if err != nil {
 		Log.Printf("failed to acquire shared SRK, falling back to creating transient SRK: %v\n", err)
@@ -83,9 +81,10 @@ func CreateIdentity(tpm transport.TPMCloser, pin []byte) (*Identity, *tag.Recipi
 			return nil, nil, fmt.Errorf("failed to create transient SRK (and no shared SRK could be acquired): %v", err)
 		}
 	}
+	return srkHandle, srkPublic, nil
+}
 
-	defer FlushHandle(tpm, srkHandle)
-
+func createECCKey(tpm transport.TPMCloser, srkHandle *tpm2.AuthHandle, srkPublic *tpm2.TPMTPublic, pin []byte) (*tpm2.CreateResponse, PINStatus, error) {
 	eccKey := tpm2.Create{
 		ParentHandle: srkHandle,
 		InPublic: tpm2.New2B(tpm2.TPMTPublic{
@@ -117,8 +116,7 @@ func CreateIdentity(tpm transport.TPMCloser, pin []byte) (*Identity, *tag.Recipi
 	}
 
 	pinstatus := NoPIN
-
-	if !bytes.Equal(pin, []byte("")) {
+	if len(pin) > 0 {
 		eccKey.InSensitive = tpm2.TPM2BSensitiveCreate{
 			Sensitive: &tpm2.TPMSSensitiveCreate{
 				UserAuth: tpm2.TPM2BAuth{
@@ -129,13 +127,29 @@ func CreateIdentity(tpm transport.TPMCloser, pin []byte) (*Identity, *tag.Recipi
 		pinstatus = HasPIN
 	}
 
-	var eccRsp *tpm2.CreateResponse
-	eccRsp, err = eccKey.Execute(tpm,
+	eccRsp, err := eccKey.Execute(tpm,
 		tpm2.HMAC(tpm2.TPMAlgSHA256, 16,
 			tpm2.AESEncryption(128, tpm2.EncryptIn),
 			tpm2.Salted(srkHandle.Handle, *srkPublic)))
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed creating TPM key: %v", err)
+		return nil, NoPIN, fmt.Errorf("failed creating TPM key: %v", err)
+	}
+	return eccRsp, pinstatus, nil
+}
+
+// Creates a new classic P-256 identity. It initializes a new SRK parent in the TPM and
+// returns the identity and the corresponding recipient.
+// Note: It does not load the identity key into the TPM.
+func CreateIdentity(tpm transport.TPMCloser, pin []byte) (*Identity, *tag.Recipient, error) {
+	srkHandle, srkPublic, err := acquireCreateSRK(tpm)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer FlushHandle(tpm, srkHandle)
+
+	eccRsp, pinstatus, err := createECCKey(tpm, srkHandle, srkPublic, pin)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	ecdhKey, err := PublicToECDH(eccRsp.OutPublic)
@@ -157,6 +171,139 @@ func CreateIdentity(tpm transport.TPMCloser, pin []byte) (*Identity, *tag.Recipi
 		return nil, nil, fmt.Errorf("failed getting recipient: %v", err)
 	}
 	return identity, recipient, nil
+}
+
+// CreateHybridIdentity creates a post-quantum hybrid (ML-KEM-768 + P-256) identity (Version 3).
+// The P-256 ECDH key is generated inside the TPM, and the 64-byte ML-KEM-768 seed is sealed to
+// the same TPM SRK (and optional PIN) using a TPM2 keyed-hash sealed data object.
+func CreateHybridIdentity(tpm transport.TPMCloser, pin []byte) (*Identity, *tag.Recipient, error) {
+	srkHandle, srkPublic, err := acquireCreateSRK(tpm)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer FlushHandle(tpm, srkHandle)
+
+	eccRsp, pinstatus, err := createECCKey(tpm, srkHandle, srkPublic, pin)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	ecdhKey, err := PublicToECDH(eccRsp.OutPublic)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed generating ML-KEM-768 key: %v", err)
+	}
+	seed := dk.Bytes()
+	defer clear(seed)
+	ek := dk.EncapsulationKey()
+
+	seedSensitive := &tpm2.TPMSSensitiveCreate{
+		Data: tpm2.NewTPMUSensitiveCreate(&tpm2.TPM2BSensitiveData{
+			Buffer: seed,
+		}),
+	}
+	if len(pin) > 0 {
+		seedSensitive.UserAuth = tpm2.TPM2BAuth{Buffer: pin}
+	}
+
+	seedObj := tpm2.Create{
+		ParentHandle: srkHandle,
+		InSensitive: tpm2.TPM2BSensitiveCreate{
+			Sensitive: seedSensitive,
+		},
+		InPublic: tpm2.New2B(tpm2.TPMTPublic{
+			Type:    tpm2.TPMAlgKeyedHash,
+			NameAlg: tpm2.TPMAlgSHA256,
+			ObjectAttributes: tpm2.TPMAObject{
+				FixedTPM:     true,
+				FixedParent:  true,
+				UserWithAuth: true,
+			},
+			Parameters: tpm2.NewTPMUPublicParms(
+				tpm2.TPMAlgKeyedHash,
+				&tpm2.TPMSKeyedHashParms{
+					Scheme: tpm2.TPMTKeyedHashScheme{
+						Scheme: tpm2.TPMAlgNull,
+					},
+				},
+			),
+		}),
+	}
+
+	seedRsp, err := seedObj.Execute(tpm,
+		tpm2.HMAC(tpm2.TPMAlgSHA256, 16,
+			tpm2.AESEncryption(128, tpm2.EncryptIn),
+			tpm2.Salted(srkHandle.Handle, *srkPublic)))
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed sealing ML-KEM-768 seed in TPM: %v", err)
+	}
+
+	identity := &Identity{
+		Version:     3,
+		PIN:         pinstatus,
+		Private:     eccRsp.OutPrivate,
+		Public:      eccRsp.OutPublic,
+		SRKName:     &srkHandle.Name,
+		SeedPrivate: seedRsp.OutPrivate,
+		SeedPublic:  seedRsp.OutPublic,
+		MLKEMPublic: ek.Bytes(),
+		publickey:   ecdhKey,
+		mlkemPubKey: ek,
+	}
+
+	recipient, err := identity.Recipient()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed getting hybrid recipient: %v", err)
+	}
+	return identity, recipient, nil
+}
+
+// UnsealMLKEMSeed loads and unseals the TPM-sealed ML-KEM-768 seed for a Version 3 identity.
+func UnsealMLKEMSeed(tpm transport.TPMCloser, pin []byte, identity *Identity) ([]byte, error) {
+	if !identity.IsHybrid() {
+		return nil, fmt.Errorf("identity does not contain a sealed ML-KEM-768 seed")
+	}
+
+	srkHandle, srkPublic, err := AcquireIdentitySRK(tpm, identity)
+	if err != nil {
+		return nil, err
+	}
+	defer FlushHandle(tpm, srkHandle)
+
+	loadRsp, err := (tpm2.Load{
+		ParentHandle: *srkHandle,
+		InPrivate:    identity.SeedPrivate,
+		InPublic:     identity.SeedPublic,
+	}).Execute(tpm)
+	if err != nil {
+		return nil, fmt.Errorf("failed loading sealed ML-KEM-768 seed handle: %v", err)
+	}
+	defer FlushHandle(tpm, loadRsp.ObjectHandle)
+
+	unsealRsp, err := (tpm2.Unseal{
+		ItemHandle: tpm2.AuthHandle{
+			Handle: loadRsp.ObjectHandle,
+			Name:   loadRsp.Name,
+			Auth:   tpm2.PasswordAuth(pin),
+		},
+	}).Execute(tpm,
+		tpm2.HMAC(tpm2.TPMAlgSHA256, 16,
+			tpm2.AESEncryption(128, tpm2.EncryptOut),
+			tpm2.Salted(srkHandle.Handle, *srkPublic)))
+	if err != nil {
+		return nil, fmt.Errorf("failed unsealing ML-KEM-768 seed: %v", err)
+	}
+
+	seed := unsealRsp.OutData.Buffer
+	if len(seed) != mlkem.SeedSize {
+		clear(seed)
+		return nil, fmt.Errorf("unexpected unsealed ML-KEM-768 seed length: %d", len(seed))
+	}
+	return seed, nil
 }
 
 func LoadIdentity(tpm transport.TPMCloser, identity *Identity) (*tpm2.AuthHandle, error) {

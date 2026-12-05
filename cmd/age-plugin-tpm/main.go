@@ -26,6 +26,7 @@ type PluginOptions struct {
 	LogFile           string
 	OldStyleRecipient bool
 	PIN               bool
+	PQ                bool
 }
 
 var example = `
@@ -113,8 +114,21 @@ func RunCli(cmd *cobra.Command, tpm transport.TPMCloser, in io.Reader, out io.Wr
 			out = f
 		}
 
-		var rcp fmt.Stringer
-		identity, recipient, err := plugin.CreateIdentity(tpm, pin)
+		var (
+			identity  *plugin.Identity
+			recipient *tag.Recipient
+			rcp       fmt.Stringer
+		)
+		if pluginOptions.OldStyleRecipient && cmd.Flags().Changed("pq") && pluginOptions.PQ {
+			return fmt.Errorf("--tpm-recipient cannot be used with --pq")
+		}
+		usePQ := pluginOptions.PQ && !pluginOptions.OldStyleRecipient
+		if usePQ {
+			identity, recipient, err = plugin.CreateHybridIdentity(tpm, pin)
+		} else {
+			fmt.Fprintln(os.Stderr, "age-plugin-tpm: warning: generating a classic P-256 key that is not post-quantum")
+			identity, recipient, err = plugin.CreateIdentity(tpm, pin)
+		}
 		if err != nil {
 			return err
 		}
@@ -140,6 +154,9 @@ func RunCli(cmd *cobra.Command, tpm transport.TPMCloser, in io.Reader, out io.Wr
 		}
 		var recipient fmt.Stringer
 		if pluginOptions.OldStyleRecipient {
+			if identity.IsHybrid() {
+				return fmt.Errorf("cannot convert a post-quantum hybrid identity to a classic --tpm-recipient")
+			}
 			recipient = identity.TPMRecipient()
 		} else {
 			recipient, err = identity.Recipient()
@@ -169,6 +186,13 @@ func RunPlugin(cmd *cobra.Command, args []string) error {
 				}
 			}
 			return tag.NewClassicRecipient(data)
+		})
+		p.HandleIdentityAsRecipient(func(data []byte) (age.Recipient, error) {
+			i, err := plugin.DecodeIdentity(page.EncodeIdentity("tpm", data))
+			if err != nil {
+				return nil, err
+			}
+			return i.Recipient()
 		})
 		if exitCode := p.RecipientV1(); exitCode != 0 {
 			return fmt.Errorf("age-plugin exited with code %d", exitCode)
@@ -236,6 +260,7 @@ func pluginFlags(cmd *cobra.Command, opts *PluginOptions) {
 	flags.StringVarP(&pluginOptions.OutputFile, "output", "o", "", "Write the result to the file.")
 
 	flags.BoolVarP(&pluginOptions.Generate, "generate", "g", false, "Generate a identity.")
+	flags.BoolVar(&pluginOptions.PQ, "pq", true, "Generate a post-quantum hybrid (ML-KEM-768 + P-256) identity (use --pq=false for classic P-256).")
 	flags.BoolVarP(&pluginOptions.PIN, "pin", "p", false, "Include a pin with the key. Alternatively export AGE_TPM_PIN.")
 
 	// Debug or logging stuff

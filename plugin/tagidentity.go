@@ -1,6 +1,8 @@
 package plugin
 
 import (
+	"bytes"
+	"crypto/mlkem"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -8,10 +10,16 @@ import (
 	"filippo.io/age"
 	"filippo.io/age/tag"
 	"filippo.io/hpke"
+	hpkecrypto "filippo.io/hpke/crypto"
 	"github.com/google/go-tpm/tpm2/transport"
 )
 
-// TPMTagIdentity implements the p256tag identity handler
+const (
+	uncompressedP256PointSize = 65
+	hybridEncapsulatedKeySize = mlkem.CiphertextSize768 + uncompressedP256PointSize
+)
+
+// TPMTagIdentity implements the p256tag/p256tagv2 and mlkem768p256tag/mlkem768p256tagv2 identity handler.
 type TPMTagIdentity struct {
 	tpm      transport.TPMCloser
 	identity *Identity
@@ -30,61 +38,103 @@ func (t *TPMTagIdentity) unwrap(block *age.Stanza) ([]byte, error) {
 		return nil, fmt.Errorf("unwrap: failed to get recipient from identity %v", err)
 	}
 
-	var computeTag func(enc []byte) ([]byte, error)
-	switch block.Type {
-	case "p256tagv2":
-		computeTag = rsp.TagV2
-	case "p256tag":
-		computeTag = rsp.Tag
-	default:
-		return nil, age.ErrIncorrectIdentity
+	var (
+		computeTag     func(enc []byte) ([]byte, error)
+		expectedEncLen int
+	)
+
+	if t.identity.IsHybrid() {
+		switch block.Type {
+		case "mlkem768p256tagv2":
+			computeTag = rsp.TagV2
+		case "mlkem768p256tag":
+			computeTag = rsp.Tag
+		default:
+			return nil, age.ErrIncorrectIdentity
+		}
+		expectedEncLen = hybridEncapsulatedKeySize
+	} else {
+		switch block.Type {
+		case "p256tagv2":
+			computeTag = rsp.TagV2
+		case "p256tag":
+			computeTag = rsp.Tag
+		default:
+			return nil, age.ErrIncorrectIdentity
+		}
+		expectedEncLen = uncompressedP256PointSize
 	}
 
 	if len(block.Args) != 2 {
 		return nil, fmt.Errorf("malformed stanza")
 	}
 
-	tag, err := b64Decode(block.Args[0])
+	tagArg, err := b64Decode(block.Args[0])
 	if err != nil {
 		return nil, fmt.Errorf("failed base64 decode tag: %v", err)
 	}
-	if len(tag) != 4 {
-		return nil, fmt.Errorf("invalid tag length: %d", len(tag))
+	if len(tagArg) != 4 {
+		return nil, fmt.Errorf("invalid tag length: %d", len(tagArg))
 	}
 
-	sessionKey, err := b64Decode(block.Args[1])
+	enc, err := b64Decode(block.Args[1])
 	if err != nil {
-		return nil, fmt.Errorf("failed base64 decode session key: %v", err)
+		return nil, fmt.Errorf("failed base64 decode encapsulated key: %v", err)
 	}
-	if len(sessionKey) != 65 {
-		return nil, fmt.Errorf("invalid session key length: %d", len(sessionKey))
+	if len(enc) != expectedEncLen {
+		return nil, fmt.Errorf("invalid encapsulated key length: %d", len(enc))
 	}
 	if len(block.Body) != 32 {
 		return nil, fmt.Errorf("invalid encrypted file key length: %d", len(block.Body))
 	}
 
-	itag, err := computeTag(sessionKey)
+	itag, err := computeTag(enc)
 	if err != nil {
 		return nil, fmt.Errorf("unwrap: failed to get tag from recipient: %v", err)
 	}
 
 	// Check if we are dealing with the correct key
-	if subtle.ConstantTimeCompare(tag, itag[:4]) != 1 {
+	if subtle.ConstantTimeCompare(tagArg, itag[:4]) != 1 {
 		return nil, age.ErrIncorrectIdentity
 	}
+
 	var pin []byte
 	if t.identity.HasPIN() {
 		pin, err = t.pin()
 		if err != nil {
 			return nil, fmt.Errorf("failed to get pin: %v", err)
 		}
+		defer clear(pin)
 	}
 
-	k, err := hpke.NewDHKEMPrivateKey(NewTPMKeyExchange(t.tpm, pin, t.identity))
-	if err != nil {
-		return nil, fmt.Errorf("failed to unwrap file key: %v", err)
+	var k hpke.PrivateKey
+	if t.identity.IsHybrid() {
+		seed, err := UnsealMLKEMSeed(t.tpm, pin, t.identity)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unwrap file key: %v", err)
+		}
+		defer clear(seed)
+
+		dk, err := mlkem.NewDecapsulationKey768(seed)
+		if err != nil {
+			return nil, fmt.Errorf("failed to derive ML-KEM-768 key: %v", err)
+		}
+		if !bytes.Equal(dk.EncapsulationKey().Bytes(), t.identity.mlkemPubKey.Bytes()) {
+			return nil, fmt.Errorf("unsealed ML-KEM-768 key does not match identity public key")
+		}
+
+		k, err = hpke.NewHybridPrivateKey(hpkecrypto.DecapsulatorFromDecapsulationKey768(dk), NewTPMKeyExchange(t.tpm, pin, t.identity))
+		if err != nil {
+			return nil, fmt.Errorf("failed to construct hybrid private key: %v", err)
+		}
+	} else {
+		k, err = hpke.NewDHKEMPrivateKey(NewTPMKeyExchange(t.tpm, pin, t.identity))
+		if err != nil {
+			return nil, fmt.Errorf("failed to unwrap file key: %v", err)
+		}
 	}
-	r, err := hpke.NewRecipient(sessionKey, k, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte("age-encryption.org/"+block.Type))
+
+	r, err := hpke.NewRecipient(enc, k, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte("age-encryption.org/"+block.Type))
 	if err != nil {
 		return nil, fmt.Errorf("failed to unwrap file key: %v", err)
 	}
@@ -112,7 +162,7 @@ func (t *TPMTagIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
 }
 
 func (t *TPMTagIdentity) Recipient() *tag.Recipient {
-	resp, err := NewTagRecipient(t.identity.publickey)
+	resp, err := t.identity.Recipient()
 	if err != nil {
 		panic("this is unexpected")
 	}

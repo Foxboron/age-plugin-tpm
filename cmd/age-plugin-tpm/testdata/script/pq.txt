@@ -1,0 +1,71 @@
+# Default --generate creates a post-quantum hybrid (ML-KEM-768 + P-256) identity
+env AGE_PQC_REQUIRED=YES
+exec age-plugin-tpm --generate -o pq-identity.txt
+grep '^# Recipient: age1tagpq1' pq-identity.txt
+
+# Offline convert produces age1tagpq1 recipient and refuses --tpm-recipient downgrade
+exec age-plugin-tpm -y pq-identity.txt -o pq-recipient.txt
+grep '^age1tagpq1' pq-recipient.txt
+! exec age-plugin-tpm -y --tpm-recipient pq-identity.txt
+stderr 'cannot convert a post-quantum hybrid identity'
+
+# Encrypt to age1tagpq1 under strict AGE_PQC_REQUIRED=YES (zero warnings) and decrypt
+stdin input.txt
+exec age -R ./pq-recipient.txt -o encrypted-pq.age
+! stderr 'warning'
+grep '^-> mlkem768p256tagv2 ' encrypted-pq.age
+stdin encrypted-pq.age
+exec age --decrypt -i ./pq-identity.txt -o -
+stdout 'Hello Post-Quantum TPM'
+! stderr 'warning'
+
+# Encrypt directly using identity-as-recipient (-e -i) under strict AGE_PQC_REQUIRED=YES
+stdin input.txt
+exec age -e -i ./pq-identity.txt -o encrypted-id.age
+! stderr 'warning'
+stdin encrypted-id.age
+exec age --decrypt -i ./pq-identity.txt -o -
+stdout 'Hello Post-Quantum TPM'
+! stderr 'warning'
+
+# Mix TPM PQ recipient with native age-keygen PQ recipient (labels match)
+exec age-keygen -o native-pq.txt
+exec age-keygen -y -o native-pq.pub native-pq.txt
+exec cat pq-recipient.txt native-pq.pub
+stdin stdout
+exec tee mixed-pq-recipients.txt
+stdin input.txt
+exec age -R ./mixed-pq-recipients.txt -o mixed.age
+! stderr 'warning'
+stdin mixed.age
+exec age --decrypt -i ./pq-identity.txt -o -
+stdout 'Hello Post-Quantum TPM'
+stdin mixed.age
+exec age --decrypt -i ./native-pq.txt -o -
+stdout 'Hello Post-Quantum TPM'
+
+# PIN-protected PQ hybrid identity round-trip
+env AGE_TPM_PIN=my-secret-pin
+exec age-plugin-tpm --generate --pin -o pin-identity.txt
+exec age-plugin-tpm -y pin-identity.txt -o pin-recipient.txt
+stdin input.txt
+exec age -R ./pin-recipient.txt -o pin-encrypted.age
+stdin pin-encrypted.age
+exec age --decrypt -i ./pin-identity.txt -o -
+stdout 'Hello Post-Quantum TPM'
+
+# Classic P-256 key generation still works with --pq=false (with warning)
+env AGE_PQC_REQUIRED=ALLOW_INSECURE
+exec age-plugin-tpm --generate --pq=false -o classic-identity.txt
+stderr 'not post-quantum'
+exec age-plugin-tpm -y classic-identity.txt -o classic-recipient.txt
+grep '^age1tag1' classic-recipient.txt
+stdin input.txt
+exec age -R ./classic-recipient.txt -o encrypted-classic.age
+grep '^-> p256tagv2 ' encrypted-classic.age
+stdin encrypted-classic.age
+exec age --decrypt -i ./classic-identity.txt -o -
+stdout 'Hello Post-Quantum TPM'
+
+-- input.txt --
+Hello Post-Quantum TPM
