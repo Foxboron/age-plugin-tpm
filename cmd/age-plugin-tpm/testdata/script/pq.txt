@@ -3,11 +3,17 @@ env AGE_PQC_REQUIRED=YES
 exec age-plugin-tpm --generate -o pq-identity.txt
 grep '^# Recipient: age1tagpq1' pq-identity.txt
 
-# Offline convert produces age1tagpq1 recipient and refuses --tpm-recipient downgrade
+# Offline convert produces age1tagpq1 recipient and refuses --tpm-recipient downgrade without leaving empty -o file
+! exec age-plugin-tpm -y --tpm-recipient -o pq-recipient.txt pq-identity.txt
+stderr 'cannot convert a post-quantum hybrid identity'
+! exists pq-recipient.txt
 exec age-plugin-tpm -y pq-identity.txt -o pq-recipient.txt
 grep '^age1tagpq1' pq-recipient.txt
-! exec age-plugin-tpm -y --tpm-recipient pq-identity.txt
-stderr 'cannot convert a post-quantum hybrid identity'
+
+# Conflicting --pq and --tpm-recipient fails before creating -o file
+! exec age-plugin-tpm --generate --pq --tpm-recipient -o conflict.txt
+stderr '--tpm-recipient cannot be used with --pq'
+! exists conflict.txt
 
 # Encrypt to age1tagpq1 under strict AGE_PQC_REQUIRED=YES (zero warnings) and decrypt
 stdin input.txt

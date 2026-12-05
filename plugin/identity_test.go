@@ -1,11 +1,14 @@
 package plugin
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"reflect"
 	"testing"
 
+	page "filippo.io/age/plugin"
 	"github.com/google/go-tpm/tpm2"
 	"github.com/google/go-tpm/tpm2/transport/simulator"
 )
@@ -150,5 +153,49 @@ func TestHybridIdentityCreateEncodeDecode(t *testing.T) {
 	}
 	if decodedRsp.String() != rsp.String() {
 		t.Fatalf("recipient mismatch: got %q want %q", decodedRsp.String(), rsp.String())
+	}
+}
+
+// TestV3RejectedByLegacyDecoder ensures a Version 3 hybrid identity cannot be
+// silently parsed by legacy (v1.0.1 / pre-v3) decoders into a classic recipient.
+func TestV3RejectedByLegacyDecoder(t *testing.T) {
+	tpm, err := simulator.OpenSimulator()
+	if err != nil {
+		t.Fatalf("failed opening tpm: %v", err)
+	}
+	defer tpm.Close()
+
+	SetLogger(io.Discard)
+	id, _, err := CreateHybridIdentity(tpm, nil)
+	if err != nil {
+		t.Fatalf("CreateHybridIdentity: %v", err)
+	}
+	encoded := id.String()
+
+	// Exact legacy v1.0.1 / d2dba4c DecodeIdentity parsing flow
+	_, raw, err := page.ParseIdentity(encoded)
+	if err != nil {
+		t.Fatalf("ParseIdentity: %v", err)
+	}
+	r := bytes.NewBuffer(raw)
+	var ver uint8
+	var pinStatus PINStatus
+	if err := binary.Read(r, binary.BigEndian, &ver); err != nil {
+		t.Fatalf("read version: %v", err)
+	}
+	if err := binary.Read(r, binary.BigEndian, &pinStatus); err != nil {
+		t.Fatalf("read pin: %v", err)
+	}
+	pub, err := tpm2.Unmarshal[tpm2.TPM2BPublic](r.Bytes())
+	if err == nil {
+		if _, ecErr := PublicToECDH(*pub); ecErr == nil {
+			t.Fatalf("legacy decoder unexpectedly extracted an ECC public key from a v3 hybrid identity")
+		}
+	}
+
+	// Trailing garbage bytes must be rejected by DecodeIdentity for v3.
+	withTrailing := page.EncodeIdentity(PluginName, append(bytes.Clone(raw), 0x00))
+	if _, err := DecodeIdentity(withTrailing); err == nil {
+		t.Fatalf("expected error for v3 identity with trailing bytes")
 	}
 }

@@ -288,12 +288,15 @@ func UnsealMLKEMSeed(tpm transport.TPMCloser, pin []byte, identity *Identity) ([
 		ItemHandle: tpm2.AuthHandle{
 			Handle: loadRsp.ObjectHandle,
 			Name:   loadRsp.Name,
-			Auth:   tpm2.PasswordAuth(pin),
+			Auth: tpm2.HMAC(
+				tpm2.TPMAlgSHA256,
+				16,
+				tpm2.Auth(pin),
+				tpm2.AESEncryption(128, tpm2.EncryptOut),
+				tpm2.Salted(srkHandle.Handle, *srkPublic),
+			),
 		},
-	}).Execute(tpm,
-		tpm2.HMAC(tpm2.TPMAlgSHA256, 16,
-			tpm2.AESEncryption(128, tpm2.EncryptOut),
-			tpm2.Salted(srkHandle.Handle, *srkPublic)))
+	}).Execute(tpm)
 	if err != nil {
 		return nil, fmt.Errorf("failed unsealing ML-KEM-768 seed: %v", err)
 	}

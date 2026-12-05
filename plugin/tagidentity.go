@@ -100,10 +100,11 @@ func (t *TPMTagIdentity) unwrap(block *age.Stanza) ([]byte, error) {
 
 	var pin []byte
 	if t.identity.HasPIN() {
-		pin, err = t.pin()
+		rawPin, err := t.pin()
 		if err != nil {
 			return nil, fmt.Errorf("failed to get pin: %v", err)
 		}
+		pin = bytes.Clone(rawPin)
 		defer clear(pin)
 	}
 

@@ -26,6 +26,9 @@ func NewTPMIdentity(tpm transport.TPMCloser, pin func() ([]byte, error), identit
 var _ age.Identity = &TPMIdentity{}
 
 func (t *TPMIdentity) unwrap(block *age.Stanza) ([]byte, error) {
+	if t.identity.IsHybrid() {
+		return nil, age.ErrIncorrectIdentity
+	}
 	if len(block.Args) < 2 || block.Type != "tpm-ecc" {
 		return nil, age.ErrIncorrectIdentity
 	}

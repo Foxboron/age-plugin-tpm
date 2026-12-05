@@ -23,6 +23,7 @@ func NewTagRecipientFromBytes(s []byte) (*tag.Recipient, error) {
 }
 
 func NewTagRecipient(ecc *ecdh.PublicKey) (*tag.Recipient, error) {
+	//lint:ignore SA1019 intentional: classic P-256 TPM identities remain supported for backwards compatibility.
 	return tag.NewClassicRecipient(MarshalCompressedEC(ecc))
 }
 

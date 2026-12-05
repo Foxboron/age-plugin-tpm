@@ -84,6 +84,9 @@ func RunCli(cmd *cobra.Command, tpm transport.TPMCloser, in io.Reader, out io.Wr
 	var err error
 	switch {
 	case pluginOptions.Generate:
+		if pluginOptions.OldStyleRecipient && cmd.Flags().Changed("pq") && pluginOptions.PQ {
+			return fmt.Errorf("--tpm-recipient cannot be used with --pq")
+		}
 
 		if pluginOptions.PIN {
 			if s := os.Getenv("AGE_TPM_PIN"); s != "" {
@@ -105,13 +108,13 @@ func RunCli(cmd *cobra.Command, tpm transport.TPMCloser, in io.Reader, out io.Wr
 				}
 			}
 		}
-		if pluginOptions.OutputFile != "" && pluginOptions.OutputFile != "-" {
-			f, err := os.OpenFile(pluginOptions.OutputFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+
+		if tpm == nil {
+			tpm, err = plugin.NewTPM("")
 			if err != nil {
 				return err
 			}
-			defer f.Close()
-			out = f
+			defer tpm.Close()
 		}
 
 		var (
@@ -119,9 +122,6 @@ func RunCli(cmd *cobra.Command, tpm transport.TPMCloser, in io.Reader, out io.Wr
 			recipient *tag.Recipient
 			rcp       fmt.Stringer
 		)
-		if pluginOptions.OldStyleRecipient && cmd.Flags().Changed("pq") && pluginOptions.PQ {
-			return fmt.Errorf("--tpm-recipient cannot be used with --pq")
-		}
 		usePQ := pluginOptions.PQ && !pluginOptions.OldStyleRecipient
 		if usePQ {
 			identity, recipient, err = plugin.CreateHybridIdentity(tpm, pin)
@@ -136,10 +136,6 @@ func RunCli(cmd *cobra.Command, tpm transport.TPMCloser, in io.Reader, out io.Wr
 		if pluginOptions.OldStyleRecipient {
 			rcp = identity.TPMRecipient()
 		}
-		if err = plugin.MarshalIdentity(identity, rcp, out); err != nil {
-			return err
-		}
-	case pluginOptions.Convert:
 		if pluginOptions.OutputFile != "" && pluginOptions.OutputFile != "-" {
 			f, err := os.OpenFile(pluginOptions.OutputFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
@@ -148,6 +144,10 @@ func RunCli(cmd *cobra.Command, tpm transport.TPMCloser, in io.Reader, out io.Wr
 			defer f.Close()
 			out = f
 		}
+		if err = plugin.MarshalIdentity(identity, rcp, out); err != nil {
+			return err
+		}
+	case pluginOptions.Convert:
 		identity, err := plugin.ParseIdentity(in)
 		if err != nil {
 			return err
@@ -163,6 +163,14 @@ func RunCli(cmd *cobra.Command, tpm transport.TPMCloser, in io.Reader, out io.Wr
 			if err != nil {
 				return err
 			}
+		}
+		if pluginOptions.OutputFile != "" && pluginOptions.OutputFile != "-" {
+			f, err := os.OpenFile(pluginOptions.OutputFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			out = f
 		}
 		return plugin.MarshalRecipient(recipient, out)
 	default:
@@ -185,6 +193,7 @@ func RunPlugin(cmd *cobra.Command, args []string) error {
 					return nil, fmt.Errorf("failed displaying message: %v", err)
 				}
 			}
+			//lint:ignore SA1019 intentional: legacy age1tpm1 recipients map to classic P-256 tagged recipients.
 			return tag.NewClassicRecipient(data)
 		})
 		p.HandleIdentityAsRecipient(func(data []byte) (age.Recipient, error) {
@@ -233,11 +242,6 @@ func RunPlugin(cmd *cobra.Command, args []string) error {
 		})
 		os.Exit(p.Main())
 	default:
-		tpm, err := plugin.NewTPM("")
-		if err != nil {
-			return err
-		}
-		defer tpm.Close()
 		in := os.Stdin
 		if inFile := cmd.Flags().Arg(0); inFile != "" && inFile != "-" {
 			f, err := os.Open(inFile)
@@ -247,7 +251,7 @@ func RunPlugin(cmd *cobra.Command, args []string) error {
 			defer f.Close()
 			in = f
 		}
-		return RunCli(cmd, tpm, in, os.Stdout)
+		return RunCli(cmd, nil, in, os.Stdout)
 	}
 	return nil
 }

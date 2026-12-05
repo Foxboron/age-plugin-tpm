@@ -124,7 +124,12 @@ func (i *Identity) Serialize() []any {
 	}
 }
 
+// TPMRecipient returns the legacy tpm-ecc recipient for classic (v1/v2) identities,
+// or nil for post-quantum hybrid identities (which must never be downgraded to classic).
 func (i *Identity) TPMRecipient() *TPMRecipient {
+	if i.IsHybrid() {
+		return nil
+	}
 	return NewTPMRecipient(i.publickey)
 }
 
@@ -146,16 +151,23 @@ func (i *Identity) String() string {
 	}
 
 	var pub []byte
-	pub = append(pub, tpm2.Marshal(i.Public)...)
-	pub = append(pub, tpm2.Marshal(i.Private)...)
-	if i.Version > 1 {
-		pub = append(pub, tpm2.Marshal(i.SRKName)...)
-	}
 	if i.Version >= 3 {
+		// Version 3 places the TPMAlgKeyedHash sealed seed before the ECC key so
+		// legacy decoders (v1.0.1 / pre-v3) fail in PublicToECDH instead of
+		// silently exporting a classic age1tag1... recipient.
 		pub = append(pub, tpm2.Marshal(i.SeedPublic)...)
 		pub = append(pub, tpm2.Marshal(i.SeedPrivate)...)
 		pub = binary.BigEndian.AppendUint16(pub, uint16(len(i.MLKEMPublic)))
 		pub = append(pub, i.MLKEMPublic...)
+		pub = append(pub, tpm2.Marshal(i.Public)...)
+		pub = append(pub, tpm2.Marshal(i.Private)...)
+		pub = append(pub, tpm2.Marshal(i.SRKName)...)
+	} else {
+		pub = append(pub, tpm2.Marshal(i.Public)...)
+		pub = append(pub, tpm2.Marshal(i.Private)...)
+		if i.Version > 1 {
+			pub = append(pub, tpm2.Marshal(i.SRKName)...)
+		}
 	}
 	b.Write(pub)
 
@@ -179,6 +191,82 @@ func DecodeIdentity(s string) (*Identity, error) {
 	}
 	if key.Version < 1 || key.Version > 3 {
 		return nil, fmt.Errorf("unsupported identity version: %d", key.Version)
+	}
+
+	if key.Version >= 3 {
+		seedPublic, err := tpm2.Unmarshal[tpm2.TPM2BPublic](r.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("failed parsing sealed seed TPMTPublic: %v", err)
+		}
+		seedContents, err := seedPublic.Contents()
+		if err != nil {
+			return nil, fmt.Errorf("failed reading sealed seed TPMTPublic contents: %v", err)
+		}
+		if seedContents.Type != tpm2.TPMAlgKeyedHash {
+			return nil, fmt.Errorf("unexpected sealed seed object type: 0x%x", seedContents.Type)
+		}
+		r.Next(len(seedPublic.Bytes()) + 2)
+
+		seedPrivate, err := tpm2.Unmarshal[tpm2.TPM2BPrivate](r.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("failed parsing sealed seed TPMTPrivate: %v", err)
+		}
+		r.Next(len(seedPrivate.Buffer) + 2)
+
+		var ekLen uint16
+		if err := binary.Read(r, binary.BigEndian, &ekLen); err != nil {
+			return nil, fmt.Errorf("failed reading ML-KEM public key length: %v", err)
+		}
+		if int(ekLen) != mlkem.EncapsulationKeySize768 {
+			return nil, fmt.Errorf("invalid ML-KEM public key length: %d", ekLen)
+		}
+		if r.Len() < int(ekLen) {
+			return nil, fmt.Errorf("truncated ML-KEM public key")
+		}
+		ekBytes := make([]byte, ekLen)
+		copy(ekBytes, r.Next(int(ekLen)))
+
+		ek, err := mlkem.NewEncapsulationKey768(ekBytes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ML-KEM-768 public key: %v", err)
+		}
+
+		public, err := tpm2.Unmarshal[tpm2.TPM2BPublic](r.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("failed parsing TPMTPublic: %v", err)
+		}
+		r.Next(len(public.Bytes()) + 2)
+
+		private, err := tpm2.Unmarshal[tpm2.TPM2BPrivate](r.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("failed parsing TPMTPrivate: %v", err)
+		}
+		r.Next(len(private.Buffer) + 2)
+
+		ecdhKey, err := PublicToECDH(*public)
+		if err != nil {
+			return nil, err
+		}
+
+		srkName, err := tpm2.Unmarshal[tpm2.TPM2BName](r.Bytes())
+		if err != nil {
+			return nil, err
+		}
+		r.Next(len(srkName.Buffer) + 2)
+
+		if r.Len() != 0 {
+			return nil, fmt.Errorf("unexpected trailing bytes in v3 identity: %d", r.Len())
+		}
+
+		key.SeedPublic = *seedPublic
+		key.SeedPrivate = *seedPrivate
+		key.MLKEMPublic = ekBytes
+		key.mlkemPubKey = ek
+		key.Public = *public
+		key.Private = *private
+		key.publickey = ecdhKey
+		key.SRKName = srkName
+		return &key, nil
 	}
 
 	public, err := tpm2.Unmarshal[tpm2.TPM2BPublic](r.Bytes())
@@ -211,43 +299,6 @@ func DecodeIdentity(s string) (*Identity, error) {
 		}
 		r.Next(len(srkName.Buffer) + 2)
 		key.SRKName = srkName
-	}
-
-	if key.Version >= 3 {
-		seedPublic, err := tpm2.Unmarshal[tpm2.TPM2BPublic](r.Bytes())
-		if err != nil {
-			return nil, fmt.Errorf("failed parsing sealed seed TPMTPublic: %v", err)
-		}
-		r.Next(len(seedPublic.Bytes()) + 2)
-
-		seedPrivate, err := tpm2.Unmarshal[tpm2.TPM2BPrivate](r.Bytes())
-		if err != nil {
-			return nil, fmt.Errorf("failed parsing sealed seed TPMTPrivate: %v", err)
-		}
-		r.Next(len(seedPrivate.Buffer) + 2)
-
-		var ekLen uint16
-		if err := binary.Read(r, binary.BigEndian, &ekLen); err != nil {
-			return nil, fmt.Errorf("failed reading ML-KEM public key length: %v", err)
-		}
-		if int(ekLen) != mlkem.EncapsulationKeySize768 {
-			return nil, fmt.Errorf("invalid ML-KEM public key length: %d", ekLen)
-		}
-		if r.Len() < int(ekLen) {
-			return nil, fmt.Errorf("truncated ML-KEM public key")
-		}
-		ekBytes := make([]byte, ekLen)
-		copy(ekBytes, r.Next(int(ekLen)))
-
-		ek, err := mlkem.NewEncapsulationKey768(ekBytes)
-		if err != nil {
-			return nil, fmt.Errorf("invalid ML-KEM-768 public key: %v", err)
-		}
-
-		key.SeedPublic = *seedPublic
-		key.SeedPrivate = *seedPrivate
-		key.MLKEMPublic = ekBytes
-		key.mlkemPubKey = ek
 	}
 
 	return &key, nil

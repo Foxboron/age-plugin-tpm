@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"filippo.io/age"
@@ -76,5 +78,70 @@ func TestEncryptDecrypt(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestConvertOfflineWithoutTPMAndNoEmptyOutputOnError(t *testing.T) {
+	tpm, err := simulator.OpenSimulator()
+	if err != nil {
+		t.Fatalf("failed opening tpm: %v", err)
+	}
+	defer tpm.Close()
+
+	var generatedKey bytes.Buffer
+	pluginOptions = PluginOptions{
+		Generate: true,
+		PQ:       true,
+	}
+	if err := RunCli(&cobra.Command{}, tpm, os.Stdin, &generatedKey); err != nil {
+		t.Fatalf("generate hybrid key: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+
+	// 1. Conflicting --generate --pq --tpm-recipient -o must not leave a 0-byte file
+	genOut := filepath.Join(tmpDir, "gen-out.txt")
+	cmd := &cobra.Command{}
+	pluginOptions = PluginOptions{}
+	pluginFlags(cmd, &pluginOptions)
+	if err := cmd.Flags().Parse([]string{"--generate", "--pq", "--tpm-recipient", "-o", genOut}); err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	if err := RunCli(cmd, tpm, os.Stdin, &bytes.Buffer{}); err == nil {
+		t.Fatalf("expected error for --pq with --tpm-recipient")
+	}
+	if _, err := os.Stat(genOut); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to exist after validation error, stat err=%v", genOut, err)
+	}
+
+	// 2. -y --tpm-recipient -o on a hybrid identity must fail without creating 0-byte file,
+	//    and then succeed offline (tpm == nil) when retried without --tpm-recipient.
+	convOut := filepath.Join(tmpDir, "recipient.txt")
+	pluginOptions = PluginOptions{
+		Convert:           true,
+		OldStyleRecipient: true,
+		OutputFile:        convOut,
+	}
+	if err := RunCli(&cobra.Command{}, nil, bytes.NewReader(generatedKey.Bytes()), &bytes.Buffer{}); err == nil {
+		t.Fatalf("expected error converting hybrid identity with --tpm-recipient")
+	}
+	if _, err := os.Stat(convOut); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to exist after convert error, stat err=%v", convOut, err)
+	}
+
+	// Retry offline (tpm == nil) to the same -o path
+	pluginOptions = PluginOptions{
+		Convert:    true,
+		OutputFile: convOut,
+	}
+	if err := RunCli(&cobra.Command{}, nil, bytes.NewReader(generatedKey.Bytes()), &bytes.Buffer{}); err != nil {
+		t.Fatalf("offline convert without TPM failed: %v", err)
+	}
+	data, err := os.ReadFile(convOut)
+	if err != nil {
+		t.Fatalf("read recipient file: %v", err)
+	}
+	if !strings.HasPrefix(string(data), "age1tagpq1") {
+		t.Fatalf("expected age1tagpq1 recipient, got %q", string(data))
 	}
 }

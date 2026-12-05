@@ -48,8 +48,16 @@ func (t *TPMKeyExchange) ECDH(remoteKey *ecdh.PublicKey) ([]byte, error) {
 	}
 	defer FlushHandle(t.tpm, handle.Handle)
 
-	// Add the AuthSession for the handle
-	handle.Auth = tpm2.PasswordAuth(t.pin)
+	// Authorize the handle with a salted HMAC session (never sending the PIN
+	// in plaintext in the command authorization area) and enable EncryptOut so
+	// the returned ECDH shared secret is encrypted in transit.
+	handle.Auth = tpm2.HMAC(
+		tpm2.TPMAlgSHA256,
+		16,
+		tpm2.Auth(t.pin),
+		tpm2.AESEncryption(128, tpm2.EncryptOut),
+		tpm2.Salted(srkHandle.Handle, *srkPublic),
+	)
 
 	p, err := nistec.NewP256Point().SetBytes(remoteKey.Bytes())
 	if err != nil {
@@ -70,13 +78,7 @@ func (t *TPMKeyExchange) ECDH(remoteKey *ecdh.PublicKey) ([]byte, error) {
 		),
 	}
 
-	// Execute the ECDHZGen command, we also add session encryption.
-	// In this case the session encryption only encrypts the private part going out of the TPM, which is the shared
-	// session key we are using in our kdf.
-	ecdhRsp, err := ecdh.Execute(t.tpm,
-		tpm2.HMAC(tpm2.TPMAlgSHA256, 16,
-			tpm2.AESEncryption(128, tpm2.EncryptOut),
-			tpm2.Salted(srkHandle.Handle, *srkPublic)))
+	ecdhRsp, err := ecdh.Execute(t.tpm)
 	if err != nil {
 		return nil, fmt.Errorf("failed ecdhzgen: %v", err)
 	}

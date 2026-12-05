@@ -3,6 +3,7 @@ package plugin
 import (
 	"bytes"
 	"crypto/ecdh"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 
 	"filippo.io/age"
 	"filippo.io/hpke"
+	"github.com/google/go-tpm/tpm2"
+	"github.com/google/go-tpm/tpm2/transport"
 	"github.com/google/go-tpm/tpm2/transport/simulator"
 )
 
@@ -335,5 +338,169 @@ func TestHybridV1CompatAndSecurityInvariants(t *testing.T) {
 	}
 	if _, err := tampered.Unwrap(tamperedStanzas); err == nil || errors.Is(err, age.ErrIncorrectIdentity) {
 		t.Fatalf("expected mismatch error for tampered ML-KEM public key, got %v", err)
+	}
+
+	// 5. Public Go API guards: TPMRecipient() returns nil and NewTPMIdentity rejects hybrid identity
+	if got := id.TPMRecipient(); got != nil {
+		t.Fatalf("expected nil TPMRecipient for hybrid identity, got %v", got)
+	}
+	legacyEccRsp := NewTPMRecipient(id.Publickey())
+	legacyEccStanzas, err := legacyEccRsp.Wrap(fileKey)
+	if err != nil {
+		t.Fatalf("legacy tpm-ecc wrap: %v", err)
+	}
+	if _, err := NewTPMIdentity(tpm, func() ([]byte, error) { return []byte("pin123"), nil }, id).Unwrap(legacyEccStanzas); !errors.Is(err, age.ErrIncorrectIdentity) {
+		t.Fatalf("expected ErrIncorrectIdentity when calling NewTPMIdentity on hybrid identity, got %v", err)
+	}
+}
+
+func TestPINCallbackSliceNotMutated(t *testing.T) {
+	tpm, err := simulator.OpenSimulator()
+	if err != nil {
+		t.Fatalf("failed opening tpm: %v", err)
+	}
+	defer tpm.Close()
+
+	SetLogger(io.Discard)
+	fileKey := []byte("0123456789abcdef")
+
+	for _, hybrid := range []bool{false, true} {
+		name := "classic"
+		if hybrid {
+			name = "hybrid"
+		}
+		t.Run(name, func(t *testing.T) {
+			cachedPIN := []byte("reusable-pin-42")
+			wantPIN := bytes.Clone(cachedPIN)
+
+			var (
+				id  *Identity
+				err error
+			)
+			if hybrid {
+				id, _, err = CreateHybridIdentity(tpm, cachedPIN)
+			} else {
+				id, _, err = CreateIdentity(tpm, cachedPIN)
+			}
+			if err != nil {
+				t.Fatalf("create identity: %v", err)
+			}
+			id.Callbacks(nil, tpm, func() ([]byte, error) {
+				// Intentionally return the same caller-owned slice every time.
+				return cachedPIN, nil
+			})
+
+			rsp, err := id.Recipient()
+			if err != nil {
+				t.Fatalf("Recipient: %v", err)
+			}
+			stanzas, err := rsp.Wrap(fileKey)
+			if err != nil {
+				t.Fatalf("Wrap: %v", err)
+			}
+
+			for attempt := 1; attempt <= 2; attempt++ {
+				got, err := id.Unwrap(stanzas)
+				if err != nil {
+					t.Fatalf("attempt %d Unwrap failed: %v", attempt, err)
+				}
+				if !bytes.Equal(got, fileKey) {
+					t.Fatalf("attempt %d fileKey mismatch", attempt)
+				}
+				if !bytes.Equal(cachedPIN, wantPIN) {
+					t.Fatalf("attempt %d mutated caller PIN slice: got %q want %q", attempt, cachedPIN, wantPIN)
+				}
+			}
+		})
+	}
+}
+
+type recordingTPM struct {
+	inner transport.TPMCloser
+	cmds  [][]byte
+}
+
+func (r *recordingTPM) Send(input []byte) ([]byte, error) {
+	r.cmds = append(r.cmds, bytes.Clone(input))
+	return r.inner.Send(input)
+}
+
+func (r *recordingTPM) Close() error {
+	return r.inner.Close()
+}
+
+// TestTPMAuthSessionHidesPINAndEncryptsResponse verifies on raw TPM2 wire frames
+// that Unseal and ECDHZGen use salted HMAC sessions with EncryptOut rather than
+// TPM_RS_PW plaintext password auth, and that raw PIN bytes never appear on the wire.
+func TestTPMAuthSessionHidesPINAndEncryptsResponse(t *testing.T) {
+	sim, err := simulator.OpenSimulator()
+	if err != nil {
+		t.Fatalf("failed opening tpm: %v", err)
+	}
+	defer sim.Close()
+
+	SetLogger(io.Discard)
+	rec := &recordingTPM{inner: sim}
+	pin := []byte("super-secret-pin-9911")
+	fileKey := []byte("0123456789abcdef")
+
+	id, rsp, err := CreateHybridIdentity(rec, pin)
+	if err != nil {
+		t.Fatalf("CreateHybridIdentity: %v", err)
+	}
+	id.Callbacks(nil, rec, func() ([]byte, error) { return pin, nil })
+
+	stanzas, err := rsp.Wrap(fileKey)
+	if err != nil {
+		t.Fatalf("Wrap: %v", err)
+	}
+	got, err := id.Unwrap(stanzas)
+	if err != nil || !bytes.Equal(got, fileKey) {
+		t.Fatalf("Unwrap failed: got=%x err=%v", got, err)
+	}
+
+	var sawUnseal, sawECDH bool
+	for _, cmd := range rec.cmds {
+		if bytes.Contains(cmd, pin) {
+			cc := binary.BigEndian.Uint32(cmd[6:10])
+			t.Fatalf("plaintext PIN found on TPM wire in command 0x%08x", cc)
+		}
+		if len(cmd) < 10 {
+			continue
+		}
+		cc := tpm2.TPMCC(binary.BigEndian.Uint32(cmd[6:10]))
+		if cc != tpm2.TPMCCUnseal && cc != tpm2.TPMCCECDHZGen {
+			continue
+		}
+		if cc == tpm2.TPMCCUnseal {
+			sawUnseal = true
+		} else {
+			sawECDH = true
+		}
+
+		// Both Unseal and ECDHZGen take 1 handle (4 bytes after 10-byte header),
+		// followed by 4-byte authorizationSize, then TPMS_AUTH_COMMAND:
+		//   sessionHandle (4B) | nonceCaller (2B + N) | sessionAttributes (1B) | hmac (2B + M)
+		if len(cmd) < 10+4+4+4+2+1 {
+			t.Fatalf("command 0x%x too short: %d", cc, len(cmd))
+		}
+		authArea := cmd[18:]
+		sessionHandle := tpm2.TPMHandle(binary.BigEndian.Uint32(authArea[0:4]))
+		if sessionHandle == tpm2.TPMRSPW {
+			t.Fatalf("command 0x%x used plaintext TPM_RS_PW password auth instead of HMAC session", cc)
+		}
+		nonceLen := int(binary.BigEndian.Uint16(authArea[4:6]))
+		if len(authArea) < 6+nonceLen+1 {
+			t.Fatalf("command 0x%x malformed auth area", cc)
+		}
+		sessionAttrs := authArea[6+nonceLen]
+		const attrEncryptOut = 0x40 // TPMA_SESSION.encrypt
+		if sessionAttrs&attrEncryptOut == 0 {
+			t.Fatalf("command 0x%x missing EncryptOut (0x40) in session attributes: 0x%02x", cc, sessionAttrs)
+		}
+	}
+
+	if !sawUnseal || !sawECDH {
+		t.Fatalf("expected both TPM2_Unseal (%v) and TPM2_ECDHZGen (%v) commands", sawUnseal, sawECDH)
 	}
 }
