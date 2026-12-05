@@ -168,6 +168,7 @@ func RunPlugin(cmd *cobra.Command, args []string) error {
 					return nil, fmt.Errorf("failed displaying message: %v", err)
 				}
 			}
+			//lint:ignore SA1019 intentional: legacy age1tpm1 recipients map to classic P-256 tagged recipients.
 			return tag.NewClassicRecipient(data)
 		})
 		if exitCode := p.RecipientV1(); exitCode != 0 {
