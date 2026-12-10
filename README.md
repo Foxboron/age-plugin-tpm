@@ -19,6 +19,9 @@ The simplest way of installing this plugin is by running the follow go command.
 
 Alternatively download the [pre-built binaries](https://github.com/foxboron/age-plugin-tpm/releases).
 
+Building from source and running `make install` installs the binary together
+with its [man page](man/age-plugin-tpm.8) as `age-plugin-tpm(8)`.
+
 # Usage
 
 ```bash

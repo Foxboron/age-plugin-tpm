@@ -1,0 +1,143 @@
+.\" SPDX-License-Identifier: MIT
+.Dd December 10, 2026
+.Dt AGE-PLUGIN-TPM 8
+.Os
+.Sh NAME
+.Nm age-plugin-tpm
+.Nd TPM-backed identities for age
+.Sh SYNOPSIS
+.Nm
+.Op Fl g
+.Op Fl y
+.Op Fl p
+.Op Fl o Ar file
+.Op Fl -log-file Ar file
+.Op Fl -tpm-recipient
+.Op Ar identity-file
+.Sh DESCRIPTION
+.Nm
+is a plugin for
+.Xr age 1
+clients such as
+.Xr age 1
+and
+.Xr rage 1 .
+It creates and manages age identities whose private key material is sealed by a
+TPM 2.0 device.
+.Pp
+When
+.Xr age 1
+encounters a recipient or identity handled by this plugin, it runs
+.Nm
+automatically, so the binary must be available in the
+.Ev PATH .
+The command can also be used directly to generate a new identity
+.Pq Fl -generate
+or to print the recipient belonging to an existing identity
+.Pq Fl -convert .
+With no mode selected, usage information is printed.
+.Pp
+TPM access is currently implemented for Linux only and requires a TPM 2.0
+device.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl y , Fl -convert
+Read an
+.Nm
+identity from
+.Ar identity-file
+or standard input and write the corresponding recipient to standard output or
+to the file given with
+.Fl -output .
+By default a p256tag recipient
+.Pq Ql age1tag1...
+is written; see
+.Fl -tpm-recipient .
+.It Fl g , Fl -generate
+Generate a new identity backed by the TPM and write it to standard output or to
+the file given with
+.Fl -output .
+The output records the creation time and the corresponding recipient as comment
+lines followed by the identity itself.
+.It Fl o Ar file , Fl -output Ar file
+Write the result to
+.Ar file
+instead of standard output.
+The value
+.Ql -
+selects standard output.
+The file is created with mode 0600 and must not already exist.
+.It Fl p , Fl -pin
+Protect the generated key with a PIN.
+When generating, the PIN is prompted for and must be entered twice.
+If the
+.Ev AGE_TPM_PIN
+environment variable is set, its value is used without prompting.
+The PIN is required whenever
+.Xr age 1
+uses the identity.
+.It Fl -log-file Ar file
+Write debug log output to
+.Ar file .
+This is intended for debugging the plugin.
+.It Fl -tpm-recipient
+Use the old-style TPM recipient
+.Pq Ql age1tpm1...
+instead of the default p256tag recipient
+.Pq Ql age1tag1...
+when generating an identity or converting one to a recipient.
+.It Fl h , Fl -help
+Print usage information.
+.It Fl v , Fl -version
+Print the version.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev AGE_TPM_PIN
+PIN used by
+.Fl -pin
+and by the plugin when
+.Xr age 1
+unlocks a PIN-protected identity.
+This allows non-interactive use.
+Note that environment variables are not secure and can be read from
+.Pa /proc/<PID>/environ .
+.It Ev AGEDEBUG
+If set to a non-empty value and
+.Fl -log-file
+is not given, debug output is written to standard error.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /dev/tpmrm0
+TPM 2.0 resource manager device used by the plugin.
+.El
+.Sh EXAMPLES
+Create an identity and derive its recipient:
+.Bd -literal -offset indent
+$ age-plugin-tpm --generate -o age-identity.txt
+$ age-plugin-tpm -y age-identity.txt > age-recipient.txt
+.Ed
+.Pp
+Encrypt and decrypt with the generated key:
+.Bd -literal -offset indent
+$ echo 'Hack The Planet!' | age -R age-recipient.txt -o test-decrypt.txt
+$ age --decrypt -i age-identity.txt -o - test-decrypt.txt
+Hack The Planet!
+.Ed
+.Pp
+Create and use a PIN-protected identity non-interactively:
+.Bd -literal -offset indent
+$ AGE_TPM_PIN=1234 age-plugin-tpm --generate --pin -o age-identity.txt
+$ AGE_TPM_PIN=1234 age --decrypt -i age-identity.txt -o - test-decrypt.txt
+.Ed
+.Sh SEE ALSO
+.Xr age 1 ,
+.Xr rage 1
+.Pp
+.Lk https://age-encryption.org "age home page"
+.Lk https://github.com/Foxboron/age-plugin-tpm "age-plugin-tpm source code"
+.Sh LICENSE
+.Nm
+is licensed under the MIT license.
+.Lk https://opensource.org/licenses/MIT "MIT license"
