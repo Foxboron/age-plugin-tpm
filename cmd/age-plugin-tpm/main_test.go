@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"filippo.io/age"
@@ -68,4 +69,31 @@ func TestEncryptDecrypt(t *testing.T) {
 			t.Fatal("filekey are not equal")
 		}
 	})
+}
+
+func TestCreateOutputFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "nested")
+	path := filepath.Join(dir, "identity.txt")
+
+	f, err := createOutputFile(path)
+	if err != nil {
+		t.Fatalf("createOutputFile failed: %v", err)
+	}
+	f.Close()
+
+	if info, err := os.Stat(dir); err != nil {
+		t.Fatalf("stat dir: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("dir mode = %o, want 700", got)
+	}
+
+	if info, err := os.Stat(path); err != nil {
+		t.Fatalf("stat file: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("file mode = %o, want 600", got)
+	}
+
+	if _, err := createOutputFile(path); err == nil {
+		t.Fatal("expected error when output file already exists")
+	}
 }
