@@ -28,23 +28,23 @@ func TestEncryptionDecryption(t *testing.T) {
 	}{
 		{
 			msg:     "test encryption/decrypt - no pin",
-			filekey: []byte("this is a test filekey"),
+			filekey: []byte("0123456789abcdef"),
 		},
 		{
 			msg:        "test encryption/decrypt - pin",
-			filekey:    []byte("this is a test filekey"),
+			filekey:    []byte("0123456789abcdef"),
 			pin:        []byte("123"),
 			decryptpin: []byte("123"),
 		},
 		{
 			msg:        "test encryption/decrypt - no pin for decryption",
-			filekey:    []byte("this is a test filekey"),
+			filekey:    []byte("0123456789abcdef"),
 			pin:        []byte("123"),
 			shouldfail: true,
 		},
 		{
 			msg:        "test encryption/decrypt - no pin for key, pin for decryption",
-			filekey:    []byte("this is a test filekey"),
+			filekey:    []byte("0123456789abcdef"),
 			pin:        []byte(""),
 			decryptpin: []byte("123"),
 			shouldfail: false,
