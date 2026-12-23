@@ -25,8 +25,16 @@ func NewTPMTagIdentity(tpm transport.TPMCloser, pin func() ([]byte, error), iden
 var _ age.Identity = &TPMTagIdentity{}
 
 func (t *TPMTagIdentity) unwrap(block *age.Stanza) ([]byte, error) {
-	if len(block.Args) < 2 || block.Type != "p256tag" {
-		return nil, age.ErrIncorrectIdentity
+	var computeTag func(enc []byte) ([]byte, error)
+	switch block.Type {
+	case "p256tagv2":
+		computeTag = t.Recipient().TagV2
+	case "p256tag":
+		computeTag = t.Recipient().Tag
+	}
+
+	if len(block.Args) < 2 {
+		return nil, fmt.Errorf("malformed stanza")
 	}
 
 	tag, err := b64Decode(block.Args[0])
@@ -34,23 +42,30 @@ func (t *TPMTagIdentity) unwrap(block *age.Stanza) ([]byte, error) {
 		return nil, fmt.Errorf("failed base64 decode session key: %v", err)
 	}
 
+	if len(tag) != 4 {
+		return nil, fmt.Errorf("invalid tag length: %d", len(tag))
+	}
+
 	sessionKey, err := b64Decode(block.Args[1])
 	if err != nil {
 		return nil, fmt.Errorf("failed base64 decode session key: %v", err)
 	}
 
-	rsp, err := t.identity.Recipient()
-	if err != nil {
-		return nil, fmt.Errorf("unwrap: failed to get recipient from identity %v", err)
+	if len(sessionKey) != 65 {
+		return nil, fmt.Errorf("invalid encapsulated key length: %d", len(sessionKey))
 	}
 
-	itag, err := rsp.Tag(sessionKey)
+	if len(block.Body) != 32 {
+		return nil, fmt.Errorf("invalid encrypted file key length: %d", len(block.Body))
+	}
+
+	itag, err := computeTag(sessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("unwrap: failed to get tag from recipient: %v", err)
 	}
 
 	// Check if we are dealing with the correct key
-	if subtle.ConstantTimeCompare(tag, itag) != 1 {
+	if subtle.ConstantTimeCompare(tag, itag[:4]) != 1 {
 		return nil, age.ErrIncorrectIdentity
 	}
 	var pin []byte
@@ -65,11 +80,15 @@ func (t *TPMTagIdentity) unwrap(block *age.Stanza) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to unwrap file key: %v", err)
 	}
-	r, err := hpke.NewRecipient(sessionKey, k, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte("age-encryption.org/p256tag"))
+	r, err := hpke.NewRecipient(sessionKey, k, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte("age-encryption.org/"+block.Type))
 	if err != nil {
 		return nil, fmt.Errorf("failed to unwrap file key: %v", err)
 	}
-	return r.Open(nil, block.Body)
+	fileKey, err := r.Open(nil, block.Body)
+	if err != nil {
+		return nil, age.ErrIncorrectIdentity
+	}
+	return fileKey, nil
 }
 
 func (t *TPMTagIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {

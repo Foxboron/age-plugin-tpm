@@ -73,7 +73,7 @@ func (i *Identity) Unwrap(stanzas []*age.Stanza) (fileKey []byte, err error) {
 	var resp age.Identity
 	for _, stanza := range stanzas {
 		switch stanza.Type {
-		case "p256tag":
+		case "p256tag", "p256tagv2":
 			resp = NewTPMTagIdentity(i.tpm, i.pin, i)
 		case "tpm-ecc":
 			if i.p != nil {

@@ -47,7 +47,7 @@ func TestEncryptDecrypt(t *testing.T) {
 
 	identity.Unwrap(nil)
 
-	fileKey := []byte("test")
+	fileKey := []byte("0123456789abcdef")
 	t.Run("Encrypt", func(t *testing.T) {
 		recipient, err := identity.Recipient()
 		if err != nil {
